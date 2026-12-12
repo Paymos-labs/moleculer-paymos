@@ -1,0 +1,88 @@
+{
+  "name": "@paymos/moleculer",
+  "version": "1.0.0",
+  "description": "Official Moleculer v0.14/v0.15 service mixin and moleculer-web raw-body webhook integration for Paymos custodial crypto payment processing (USDT, USDC, USD1, DAI, and gold-backed XAUT across 13 mainnet networks).",
+  "keywords": [
+    "moleculer",
+    "moleculer-service",
+    "moleculer-mixin",
+    "moleculer-web",
+    "microservices",
+    "paymos",
+    "crypto",
+    "payments",
+    "stablecoins",
+    "usdt",
+    "usdc",
+    "usd1",
+    "dai",
+    "xaut",
+    "webhooks",
+    "hmac"
+  ],
+  "homepage": "https://paymos.io/docs/server-sdks",
+  "bugs": {
+    "url": "https://github.com/Paymos-labs/moleculer-paymos/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Paymos-labs/moleculer-paymos.git"
+  },
+  "license": "MIT",
+  "author": "Paymos Labs <alex@paymos.io>",
+  "type": "module",
+  "main": "./dist/cjs/index.js",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/esm/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.js"
+      }
+    },
+    "./webhooks": {
+      "import": {
+        "types": "./dist/esm/webhooks.d.ts",
+        "default": "./dist/esm/webhooks.js"
+      },
+      "require": {
+        "types": "./dist/cjs/webhooks.d.ts",
+        "default": "./dist/cjs/webhooks.js"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    "SECURITY.md"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "prepack": "npm run build && npm run typecheck && npm test"
+  },
+  "peerDependencies": {
+    "moleculer": "^0.14.0 || ^0.15.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "moleculer": "^0.14.35",
+    "typescript": "^5.8.0",
+    "vitest": "^3.2.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
