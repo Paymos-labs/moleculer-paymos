@@ -504,4 +504,111 @@ describe("createMoleculerWebPaymosRoute over real Node HTTP streams & Moleculer 
     expect(badResp.headers["content-type"]).toBe("application/problem+json; charset=utf-8");
     expect(badResp.json.code).toBe("invalid_signature");
   });
+
+  it("enforces whsec_live_/whsec_test_ parity and strict boolean data.is_test BEFORE dedup and onEvent in direct route mode (R10-A5-02)", async () => {
+    expect(() =>
+      createMoleculerWebPaymosRoute({
+        apiKey: "pk_live_route_1",
+        webhookSecret: "whsec_test_route_mismatch",
+      }),
+    ).toThrow(/conflicts with the configured Paymos API key or environment/);
+
+    const dedupStore = new InMemoryWebhookDedupStore({ maxEntries: 50 });
+    const received: PaymosWebhookEvent[] = [];
+    const liveSecret = "whsec_live_route_parity";
+    const route = createMoleculerWebPaymosRoute({
+      apiKey: "pk_live_route_parity",
+      webhookSecret: () => liveSecret,
+      nowSeconds: 1700000000,
+      dedupStore,
+      onEvent: (event) => {
+        received.push(event);
+      },
+    });
+    const port = await startRouteServer(route);
+
+    for (const [idx, badData] of [
+      { invoice_id: "inv_1", is_test: true },
+      { invoice_id: "inv_1" },
+      { invoice_id: "inv_1", is_test: "false" },
+      { invoice_id: "inv_1", is_test: 0 },
+      { invoice_id: "inv_1", is_test: null },
+    ].entries()) {
+      const badBody = JSON.stringify({
+        event_id: `evt_route_bad_${idx}`,
+        event_type: "invoice.paid",
+        version: 1,
+        occurred_at: 1700000000,
+        data: badData,
+      });
+      const sig = buildPaymosWebhookSignatureHeader({
+        secret: liveSecret,
+        timestamp: 1700000000,
+        rawBody: badBody,
+      });
+      const resp = await sendRawHttp(port, {
+        headers: { "content-type": "application/json", "x-webhook-signature": sig },
+        body: badBody,
+      });
+      expect(resp.status).toBe(403);
+      expect(resp.json).toEqual({
+        type: "https://paymos.io/docs/errors/codes#environment_mismatch",
+        title: "Forbidden",
+        status: 403,
+        detail:
+          "Webhook secret or event environment does not match the configured Paymos environment.",
+        code: "environment_mismatch",
+      });
+    }
+    expect(dedupStore.size).toBe(0);
+    expect(received).toHaveLength(0);
+
+    // Dynamic resolver returning mismatched whsec_test_* secret against pk_live_* fails closed with HTTP 403
+    const dynMismatchRoute = createMoleculerWebPaymosRoute({
+      apiKey: "pk_live_dyn",
+      webhookSecret: () => "whsec_test_dyn_mismatch",
+      nowSeconds: 1700000000,
+      onEvent: () => {
+        received.push({} as PaymosWebhookEvent);
+      },
+    });
+    const dynPort = await startRouteServer(dynMismatchRoute);
+    const liveBody = JSON.stringify({
+      event_id: "evt_route_live_ok",
+      event_type: "invoice.paid",
+      version: 1,
+      occurred_at: 1700000000,
+      data: { invoice_id: "inv_ok", is_test: false },
+    });
+    const dynResp = await sendRawHttp(dynPort, {
+      headers: {
+        "content-type": "application/json",
+        "x-webhook-signature": buildPaymosWebhookSignatureHeader({
+          secret: "whsec_test_dyn_mismatch",
+          timestamp: 1700000000,
+          rawBody: liveBody,
+        }),
+      },
+      body: liveBody,
+    });
+    expect(dynResp.status).toBe(403);
+    expect(dynResp.json.code).toBe("environment_mismatch");
+    expect(received).toHaveLength(0);
+
+    // Valid live event passes and populates dedup
+    const okResp = await sendRawHttp(port, {
+      headers: {
+        "content-type": "application/json",
+        "x-webhook-signature": buildPaymosWebhookSignatureHeader({
+          secret: liveSecret,
+          timestamp: 1700000000,
+          rawBody: liveBody,
+        }),
+      },
+      body: liveBody,
+    });
+    expect(okResp.status).toBe(200);
+    expect(dedupStore.completedCount).toBe(1);
+    expect(received).toHaveLength(1);
+  });
 });

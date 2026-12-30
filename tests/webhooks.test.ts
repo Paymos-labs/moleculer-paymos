@@ -232,5 +232,15 @@ describe("@paymos/moleculer/webhooks standalone verification & O(1) dedup store"
       detail: "Webhook event is already being processed; retry shortly.",
       code: "event_in_flight",
     });
+
+    const envMismatch = buildWebhookProblemDetails("environment_mismatch");
+    expect(envMismatch).toEqual({
+      type: "https://paymos.io/docs/errors/codes#environment_mismatch",
+      title: "Forbidden",
+      status: 403,
+      detail:
+        "Webhook secret or event environment does not match the configured Paymos environment.",
+      code: "environment_mismatch",
+    });
   });
 });

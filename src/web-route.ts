@@ -19,8 +19,11 @@ import {
   InMemoryWebhookDedupStore,
   buildWebhookProblemDetails,
   hasDuplicateRawHeader,
+  isWebhookEventEnvironmentValid,
+  normalizeWebhookSecrets,
   parsePaymosWebhookPayload,
   parsePaymosWebhookSignatureHeader,
+  resolveWebhookEnvironmentParity,
   verifyPaymosWebhook,
   type PaymosWebhookDedupStartResult,
   type PaymosWebhookDedupStore,
@@ -66,6 +69,10 @@ export interface MoleculerWebPaymosRouteOptions<TData = Record<string, unknown>>
    * fails closed with `401 invalid_signature` (zero secret-presence oracle).
    */
   readonly webhookSecret?: PaymosWebhookSecretResolver | undefined;
+  /** Optional Paymos API key (`pk_live_*`/`pk_test_*`/`rk_live_*`/`rk_test_*`) for webhook environment parity. */
+  readonly apiKey?: string | undefined;
+  /** Optional explicit Paymos environment (`"production"`/`"live"` or `"sandbox"`/`"test"`). */
+  readonly environment?: string | undefined;
   /** Replay window tolerance in seconds (`0..86400`). Defaults to `300`. */
   readonly toleranceSeconds?: number | undefined;
   /** Header carrying the Paymos signature. Defaults to `"X-Webhook-Signature"`. */
@@ -363,6 +370,9 @@ function mapActionErrorToProblem(error: unknown): {
     if (statusCode === 401) {
       return { code: "invalid_signature" };
     }
+    if (statusCode === 403 && dataCode === "environment_mismatch") {
+      return { code: "environment_mismatch" };
+    }
     if (statusCode === 400 && dataCode === "invalid_utf8") {
       return { code: "invalid_utf8" };
     }
@@ -476,6 +486,19 @@ export function createMoleculerWebPaymosRoute<TData = Record<string, unknown>>(
     typeof options.serviceAction === "string" && options.serviceAction.trim() !== ""
       ? options.serviceAction.trim()
       : undefined;
+
+  const staticWebhookSecrets =
+    typeof options.webhookSecret === "function"
+      ? undefined
+      : normalizeWebhookSecrets(options.webhookSecret);
+  const staticEnvParity = resolveWebhookEnvironmentParity({
+    environment: options.environment,
+    apiKey: options.apiKey,
+    webhookSecrets: staticWebhookSecrets,
+  });
+  if (!staticEnvParity.ok) {
+    throw new PaymosConfigurationError(staticEnvParity.message);
+  }
 
   const requireJsonContentType = options.requireJsonContentType !== false;
   const allowUnknownEventTypes = options.allowUnknownEventTypes === true;
@@ -696,6 +719,22 @@ export function createMoleculerWebPaymosRoute<TData = Record<string, unknown>>(
           return;
         }
         sendProblemHttp(res, "invalid_payload");
+        return;
+      }
+
+      // 5b. Enforce whsec_live_/whsec_test_ prefix parity and strict boolean data.is_test
+      //     strictly BEFORE dedup acquisition and handler/broker dispatch.
+      const runtimeEnvParity = resolveWebhookEnvironmentParity({
+        environment: options.environment,
+        apiKey: options.apiKey,
+        webhookSecrets: normalizeWebhookSecrets(resolvedSecret),
+      });
+      if (
+        !runtimeEnvParity.ok ||
+        (runtimeEnvParity.expectedEnvironment !== null &&
+          !isWebhookEventEnvironmentValid(event, runtimeEnvParity.expectedEnvironment))
+      ) {
+        sendProblemHttp(res, "environment_mismatch");
         return;
       }
 

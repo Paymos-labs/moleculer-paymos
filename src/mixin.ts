@@ -48,11 +48,14 @@ import type {
 } from "./types.js";
 import {
   InMemoryWebhookDedupStore,
+  isWebhookEventEnvironmentValid,
   normalizeWebhookSecrets,
   parsePaymosWebhookPayload,
+  resolveWebhookEnvironmentParity,
   verifyPaymosWebhook,
   type PaymosWebhookDedupStartResult,
   type PaymosWebhookDedupStore,
+  type PaymosWebhookEnvironment,
   type PaymosWebhookSecretInput,
 } from "./webhooks.js";
 
@@ -110,6 +113,8 @@ export interface PaymosServiceMixinOptions extends PaymosClientTransportOptions 
   readonly payoutApiSecret?: string | undefined;
   /** Paymos webhook signing secret (`whsec_*`) or rotated array of up to 8 secrets for `processWebhook`. */
   readonly webhookSecret?: PaymosWebhookSecretInput | undefined;
+  /** Optional explicit Paymos environment (`"production"`/`"live"` or `"sandbox"`/`"test"`). */
+  readonly environment?: string | undefined;
   /** Replay window tolerance in seconds (`0..86400`). Defaults to `300`. */
   readonly webhookToleranceSeconds?: number | undefined;
   /** Maximum webhook body size in bytes before `413`. Defaults to `1048576` (1 MiB). */
@@ -193,6 +198,7 @@ interface InternalServiceState {
   readonly payoutClient: PaymosHttpClient | null;
   readonly publicClient: PaymosHttpClient;
   readonly webhookSecrets: readonly string[] | null;
+  readonly expectedWebhookEnvironment: PaymosWebhookEnvironment | null;
   readonly webhookToleranceSeconds: number;
   readonly webhookMaxBodyBytes: number;
   readonly dedupStore: PaymosWebhookDedupStore | null;
@@ -378,6 +384,20 @@ function validateCommonOptions(options: PaymosServiceMixinOptions): {
     }
   }
 
+  const staticWebhookSecrets = normalizeWebhookSecrets(options.webhookSecret);
+  const staticParity = resolveWebhookEnvironmentParity({
+    environment: options.environment,
+    apiKey: options.apiKey ?? options.paymentApiKey,
+    clientEnvironments: [
+      options.client instanceof PaymosHttpClient ? options.client.keyEnvironment : null,
+      options.payoutClient instanceof PaymosHttpClient ? options.payoutClient.keyEnvironment : null,
+    ],
+    webhookSecrets: staticWebhookSecrets,
+  });
+  if (!staticParity.ok) {
+    throw new PaymosConfigurationError(staticParity.message);
+  }
+
   return { webhookToleranceSeconds, webhookMaxBodyBytes, emitMode, eventPrefix };
 }
 
@@ -544,6 +564,15 @@ function buildInternalState(
     }
   }
 
+  const webhookEnvParity = resolveWebhookEnvironmentParity({
+    environment: mergedOptions.environment,
+    clientEnvironments: [paymentClient?.keyEnvironment, payoutClient?.keyEnvironment],
+    webhookSecrets,
+  });
+  if (!webhookEnvParity.ok) {
+    throw new PaymosConfigurationError(webhookEnvParity.message);
+  }
+
   const publicClient =
     paymentClient ??
     payoutClient ??
@@ -573,6 +602,7 @@ function buildInternalState(
     payoutClient,
     publicClient,
     webhookSecrets,
+    expectedWebhookEnvironment: webhookEnvParity.expectedEnvironment,
     webhookToleranceSeconds,
     webhookMaxBodyBytes,
     dedupStore,
@@ -1232,6 +1262,24 @@ export function PaymosServiceMixin(
           const { event } = parsePaymosWebhookPayload(rawBody, {
             allowUnknownEventTypes: state.allowUnknownWebhookEvents,
           });
+
+          // 5b. Enforce strict boolean data.is_test parity strictly BEFORE dedup acquisition and event emission.
+          if (
+            state.expectedWebhookEnvironment !== null &&
+            !isWebhookEventEnvironmentValid(event, state.expectedWebhookEnvironment)
+          ) {
+            throw new PaymosMoleculerError(
+              "Webhook secret or event environment does not match the configured Paymos environment.",
+              {
+                code: 403,
+                type: "PAYMOS_ENVIRONMENT_MISMATCH",
+                retryable: false,
+                problemCode: "environment_mismatch",
+                data: { code: "environment_mismatch" },
+                secrets: state.secrets,
+              },
+            );
+          }
 
           // 6. Enforce fail-closed O(1) deduplication on verified event.event_id.
           let claimed = false;

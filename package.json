@@ -1,6 +1,6 @@
 {
   "name": "@paymos/moleculer",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Official Moleculer v0.14/v0.15 service mixin and moleculer-web raw-body webhook integration for Paymos custodial crypto payment processing (USDT, USDC, USD1, DAI, and gold-backed XAUT across 13 mainnet networks).",
   "keywords": [
     "moleculer",

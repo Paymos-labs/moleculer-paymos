@@ -680,4 +680,115 @@ describe("PaymosServiceMixin on a real Moleculer ServiceBroker", () => {
     expect(e413.code).toBe(413);
     expect(e413.type).toBe("PAYMOS_PAYLOAD_TOO_LARGE");
   });
+
+  it("enforces whsec_live_/whsec_test_ parity and strict boolean data.is_test BEFORE dedup acquisition and emission (R10-A5-02)", async () => {
+    // 1. Static config mismatch throws PaymosConfigurationError at service creation
+    expect(() =>
+      PaymosServiceMixin({
+        apiKey: "pk_live_mol_1",
+        apiSecret: "sk_live_mol_1",
+        webhookSecret: "whsec_test_mismatch",
+      }),
+    ).toThrow(PaymosConfigurationError);
+
+    expect(() =>
+      PaymosServiceMixin({
+        apiKey: "pk_test_mol_1",
+        apiSecret: "sk_test_mol_1",
+        webhookSecret: ["whsec_test_ok", "whsec_live_mixed"],
+      }),
+    ).toThrow(PaymosConfigurationError);
+
+    expect(() =>
+      PaymosServiceMixin({
+        environment: "production",
+        webhookSecret: "whsec_test_mismatch",
+      }),
+    ).toThrow(PaymosConfigurationError);
+
+    // 2. Runtime strict boolean data.is_test check rejects with 403 environment_mismatch BEFORE dedup & event emission
+    const dedupStore = new InMemoryWebhookDedupStore({ maxEntries: 50 });
+    const emitted: PaymosWebhookEvent[] = [];
+    const hookCalls: PaymosWebhookEvent[] = [];
+    const liveSecret = "whsec_live_mol_parity";
+    const broker = await startBroker();
+
+    broker.createService({
+      name: "paymosLive",
+      mixins: [
+        PaymosServiceMixin({
+          apiKey: "pk_live_mol_parity",
+          apiSecret: "sk_live_mol_parity",
+          webhookSecret: liveSecret,
+          webhookNowSeconds: () => 1700000000,
+          webhookDedupStore: dedupStore,
+          onWebhookEvent: (event) => {
+            hookCalls.push(event);
+          },
+        }),
+      ],
+    });
+    broker.createService({
+      name: "liveListener",
+      events: {
+        "paymos.webhook.invoice.paid"(ctx: Context<PaymosWebhookEvent>) {
+          emitted.push(ctx.params);
+        },
+      },
+    });
+    await broker.start();
+
+    for (const [idx, badData] of [
+      { invoice_id: "inv_1", is_test: true },
+      { invoice_id: "inv_1" },
+      { invoice_id: "inv_1", is_test: "false" },
+      { invoice_id: "inv_1", is_test: 0 },
+      { invoice_id: "inv_1", is_test: null },
+    ].entries()) {
+      const badBody = JSON.stringify({
+        event_id: `evt_mol_bad_${idx}`,
+        event_type: "invoice.paid",
+        version: 1,
+        occurred_at: 1700000000,
+        data: badData,
+      });
+      const sig = buildPaymosWebhookSignatureHeader({
+        secret: liveSecret,
+        timestamp: 1700000000,
+        rawBody: badBody,
+      });
+      const err = (await broker
+        .call("paymosLive.processWebhook", { rawBody: badBody, signatureHeader: sig })
+        .catch((e: unknown) => e)) as PaymosMoleculerError;
+      expect(err).toBeInstanceOf(PaymosMoleculerError);
+      expect(err.code).toBe(403);
+      expect(err.type).toBe("PAYMOS_ENVIRONMENT_MISMATCH");
+      expect(err.data).toMatchObject({ code: "environment_mismatch" });
+    }
+    expect(dedupStore.size).toBe(0);
+    expect(hookCalls).toHaveLength(0);
+    expect(emitted).toHaveLength(0);
+
+    // Valid live event with is_test: false succeeds
+    const okBody = JSON.stringify({
+      event_id: "evt_mol_live_ok",
+      event_type: "invoice.paid",
+      version: 1,
+      occurred_at: 1700000000,
+      data: { invoice_id: "inv_ok", is_test: false },
+    });
+    const okSig = buildPaymosWebhookSignatureHeader({
+      secret: liveSecret,
+      timestamp: 1700000000,
+      rawBody: okBody,
+    });
+    const res = (await broker.call("paymosLive.processWebhook", {
+      rawBody: okBody,
+      signatureHeader: okSig,
+    })) as ProcessWebhookResult;
+    expect(res.received).toBe(true);
+    expect(dedupStore.completedCount).toBe(1);
+    expect(hookCalls).toHaveLength(1);
+    expect(emitted).toHaveLength(1);
+  });
 });

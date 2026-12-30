@@ -926,4 +926,87 @@ describe("Round-1 hostile audit regression tests (CRITICAL, HIGH, MEDIUM & LOW)"
       code: "request_timeout",
     });
   });
+
+  it("R10-A5-02: maps regenerated cross-node 403 environment_mismatch cleanly over real two-broker JSON RPC", async () => {
+    const namespace = `paymos-env-rpc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const gatewayBroker = new ServiceBroker({
+      nodeID: "gw-env",
+      namespace,
+      transporter: "Fake",
+      serializer: "JSON",
+      logger: false,
+    });
+    const workerBroker = new ServiceBroker({
+      nodeID: "wk-env",
+      namespace,
+      transporter: "Fake",
+      serializer: "JSON",
+      logger: false,
+    });
+    brokers.push(gatewayBroker, workerBroker);
+
+    const emitted: PaymosWebhookEvent[] = [];
+    const dedupStore = new InMemoryWebhookDedupStore({ maxEntries: 50 });
+    workerBroker.createService({
+      name: "paymosEnv",
+      mixins: [
+        PaymosServiceMixin({
+          apiKey: "pk_live_rpc_1",
+          apiSecret: "sk_live_rpc_1",
+          webhookSecret: "whsec_live_rpc_1",
+          webhookNowSeconds: () => 1700000000,
+          webhookDedupStore: dedupStore,
+        }),
+      ],
+    });
+    workerBroker.createService({
+      name: "ordersEnv",
+      events: {
+        "paymos.webhook.invoice.paid"(ctx: Context<PaymosWebhookEvent>) {
+          emitted.push(ctx.params);
+        },
+      },
+    });
+    await Promise.all([gatewayBroker.start(), workerBroker.start()]);
+    await gatewayBroker.waitForServices(["paymosEnv"]);
+
+    const route = createMoleculerWebPaymosRoute({
+      path: "/webhooks/paymos",
+      serviceAction: "paymosEnv.processWebhook",
+      broker: gatewayBroker,
+    });
+    const port = await startHttpServer((req, res) => {
+      void route.aliases["/"].call({ broker: gatewayBroker }, req, res);
+    });
+
+    const sandboxPayload = JSON.stringify({
+      event_id: "evt_rpc_cross_env",
+      event_type: "invoice.paid",
+      version: 1,
+      occurred_at: 1700000000,
+      data: { invoice_id: "inv_rpc_1", is_test: true },
+    });
+    const sig = buildPaymosWebhookSignatureHeader({
+      secret: "whsec_live_rpc_1",
+      timestamp: 1700000000,
+      rawBody: sandboxPayload,
+    });
+    const resp = await fetch(`http://127.0.0.1:${port}/webhooks/paymos`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-webhook-signature": sig },
+      body: sandboxPayload,
+    });
+    expect(resp.status).toBe(403);
+    expect(resp.headers.get("content-type")).toBe("application/problem+json; charset=utf-8");
+    expect(await resp.json()).toEqual({
+      type: "https://paymos.io/docs/errors/codes#environment_mismatch",
+      title: "Forbidden",
+      status: 403,
+      detail:
+        "Webhook secret or event environment does not match the configured Paymos environment.",
+      code: "environment_mismatch",
+    });
+    expect(dedupStore.size).toBe(0);
+    expect(emitted).toHaveLength(0);
+  });
 });

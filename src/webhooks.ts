@@ -806,6 +806,7 @@ export type PaymosWebhookProblemCode =
   | "request_timeout"
   | "invalid_signature"
   | "timestamp_skew"
+  | "environment_mismatch"
   | "payload_too_large"
   | "invalid_utf8"
   | "invalid_json"
@@ -814,7 +815,128 @@ export type PaymosWebhookProblemCode =
   | "webhook_overloaded"
   | "webhook_handler_error";
 
-export type PaymosWebhookProblemStatus = 400 | 401 | 405 | 408 | 413 | 415 | 500 | 503;
+export type PaymosWebhookProblemStatus = 400 | 401 | 403 | 405 | 408 | 413 | 415 | 500 | 503;
+
+export type PaymosWebhookEnvironment = "live" | "test";
+
+export function classifyWebhookCredentialEnvironment(
+  value: unknown,
+): PaymosWebhookEnvironment | null {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const trimmed = value.trim();
+  if (/^(?:pk|rk|sk|whsec)_live_/i.test(trimmed)) {
+    return "live";
+  }
+  if (/^(?:pk|rk|sk|whsec)_test_/i.test(trimmed)) {
+    return "test";
+  }
+  return null;
+}
+
+export function parseExplicitWebhookEnvironment(
+  rawValue: unknown,
+): { readonly present: boolean; readonly value: PaymosWebhookEnvironment | null } {
+  if (rawValue === undefined || rawValue === null) {
+    return { present: false, value: null };
+  }
+  if (typeof rawValue !== "string") {
+    return { present: true, value: null };
+  }
+  const normalized = toAsciiLowerCase(rawValue.trim());
+  if (normalized === "") {
+    return { present: false, value: null };
+  }
+  if (normalized === "live" || normalized === "production" || normalized === "prod") {
+    return { present: true, value: "live" };
+  }
+  if (normalized === "test" || normalized === "sandbox") {
+    return { present: true, value: "test" };
+  }
+  return { present: true, value: null };
+}
+
+export function resolveWebhookEnvironmentParity(sources: {
+  readonly environment?: unknown;
+  readonly apiKey?: unknown;
+  readonly clientEnvironments?: readonly (PaymosWebhookEnvironment | null | undefined)[];
+  readonly webhookSecrets?: readonly string[] | null | undefined;
+}):
+  | { readonly ok: true; readonly expectedEnvironment: PaymosWebhookEnvironment | null }
+  | { readonly ok: false; readonly message: string } {
+  const parsedEnv = parseExplicitWebhookEnvironment(sources.environment);
+  if (parsedEnv.present && parsedEnv.value === null) {
+    return {
+      ok: false,
+      message: 'Configured Paymos environment must be "production"/"live" or "sandbox"/"test".',
+    };
+  }
+
+  const detected = new Set<PaymosWebhookEnvironment>();
+  if (parsedEnv.value !== null) {
+    detected.add(parsedEnv.value);
+  }
+  const apiKeyEnv = classifyWebhookCredentialEnvironment(sources.apiKey);
+  if (apiKeyEnv !== null) {
+    detected.add(apiKeyEnv);
+  }
+
+  let firstClientEnv: PaymosWebhookEnvironment | null = null;
+  if (sources.clientEnvironments) {
+    for (const env of sources.clientEnvironments) {
+      if (env === "live" || env === "test") {
+        if (firstClientEnv === null) {
+          firstClientEnv = env;
+        }
+        detected.add(env);
+      }
+    }
+  }
+
+  let firstSecretEnv: PaymosWebhookEnvironment | null = null;
+  if (sources.webhookSecrets) {
+    for (const secret of sources.webhookSecrets) {
+      const env = classifyWebhookCredentialEnvironment(secret);
+      if (env !== null) {
+        if (firstSecretEnv === null) {
+          firstSecretEnv = env;
+        }
+        detected.add(env);
+      }
+    }
+  }
+
+  if (detected.has("live") && detected.has("test")) {
+    return {
+      ok: false,
+      message:
+        "Paymos webhook signing secret prefix (whsec_live_*/whsec_test_*) conflicts with the configured Paymos API key or environment.",
+    };
+  }
+
+  return {
+    ok: true,
+    expectedEnvironment: parsedEnv.value ?? apiKeyEnv ?? firstClientEnv ?? firstSecretEnv ?? null,
+  };
+}
+
+export function isWebhookEventEnvironmentValid(
+  event: PaymosWebhookEvent<unknown>,
+  expectedEnvironment: PaymosWebhookEnvironment,
+): boolean {
+  const eventData =
+    event.data !== null && typeof event.data === "object" && !Array.isArray(event.data)
+      ? (event.data as Record<string, unknown>)
+      : null;
+  const expectedIsTest = expectedEnvironment === "test";
+  return (
+    eventData !== null &&
+    Object.prototype.hasOwnProperty.call(eventData, "is_test") &&
+    typeof eventData.is_test === "boolean" &&
+    eventData.is_test === expectedIsTest
+  );
+}
 
 export interface PaymosRfc9457Problem {
   readonly type: string;
@@ -861,6 +983,14 @@ export const PAYMOS_WEBHOOK_PROBLEMS: Readonly<
     status: 401,
     detail: "Webhook timestamp is outside the allowed replay window.",
     code: "timestamp_skew",
+  }),
+  environment_mismatch: Object.freeze({
+    type: `${PAYMOS_PROBLEM_TYPE_BASE}environment_mismatch`,
+    title: "Forbidden",
+    status: 403,
+    detail:
+      "Webhook secret or event environment does not match the configured Paymos environment.",
+    code: "environment_mismatch",
   }),
   payload_too_large: Object.freeze({
     type: `${PAYMOS_PROBLEM_TYPE_BASE}payload_too_large`,
