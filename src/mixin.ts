@@ -163,9 +163,13 @@ export interface PaymosServiceMixinOptions extends PaymosClientTransportOptions 
    */
   readonly enableSandbox?: boolean | undefined;
   /**
-   * Fail-closed RBAC hook invoked before EVERY Paymos action.
-   * When configured, MUST explicitly return `true` (strict `=== true`); returning any other value
-   * or throwing denies execution with a sanitized `403 PAYMOS_FORBIDDEN` error.
+   * Mandatory fail-closed RBAC hook for all Merchant API actions (required — throws
+   * `PaymosConfigurationError` if omitted whenever Merchant API credentials are configured).
+   * MUST explicitly return `true` (strict `=== true`); returning any other value or throwing
+   * denies execution with a sanitized `403 PAYMOS_FORBIDDEN` error.
+   * Webhook-only services without Merchant API credentials may omit `authorize` for
+   * `processWebhook` (which verifies `X-Webhook-Signature`), while still invoking `authorize`
+   * if provided; all other actions fail closed with `403 PAYMOS_FORBIDDEN` when omitted.
    */
   readonly authorize?: PaymosAuthorizeHook | undefined;
   /**
@@ -418,6 +422,23 @@ function pickTransportOptions(
   };
 }
 
+function hasMerchantApiCredentials(options: PaymosServiceMixinOptions): boolean {
+  const rec = options as Record<string, unknown>;
+  return (
+    options.client !== undefined ||
+    options.payoutClient !== undefined ||
+    options.apiKey !== undefined ||
+    options.paymentApiKey !== undefined ||
+    rec.paymentKey !== undefined ||
+    options.apiSecret !== undefined ||
+    options.paymentApiSecret !== undefined ||
+    options.payoutApiKey !== undefined ||
+    rec.payoutKey !== undefined ||
+    options.payoutApiSecret !== undefined ||
+    rec.payoutSecret !== undefined
+  );
+}
+
 function buildInternalState(
   mergedOptions: PaymosServiceMixinOptions,
   gates: {
@@ -515,6 +536,15 @@ function buildInternalState(
         "Payment and Payout clients must belong to the same environment (both test or both live).",
       );
     }
+  }
+
+  if (
+    (paymentClient !== null || payoutClient !== null) &&
+    typeof mergedOptions.authorize !== "function"
+  ) {
+    throw new PaymosConfigurationError(
+      "PaymosServiceMixin requires an authorize(ctx, operation) callback function when Merchant API credentials are configured (fail-closed).",
+    );
   }
 
   if (gates.enableWithdrawals && payoutClient === null) {
@@ -639,7 +669,19 @@ async function enforceAuthorize(
   ctx: Context<any, any>,
   operation: PaymosMoleculerOperation,
 ): Promise<void> {
-  if (!state.authorize) return;
+  if (!state.authorize) {
+    // Webhook-only services authenticate processWebhook via Paymos HMAC-SHA256 X-Webhook-Signature.
+    // All other actions fail closed with 403 PAYMOS_FORBIDDEN when authorize is not configured.
+    if (operation === "processWebhook") return;
+    throw new PaymosMoleculerError("Access denied for this Paymos operation.", {
+      code: 403,
+      type: "PAYMOS_FORBIDDEN",
+      retryable: false,
+      problemCode: "forbidden",
+      data: { code: "forbidden", operation },
+      secrets: state.secrets,
+    });
+  }
   let allowed: unknown;
   try {
     allowed = await state.authorize(ctx, operation);
@@ -840,7 +882,11 @@ async function releaseDedupSafely(
  * - Withdrawals and balances require dedicated Payout (`rk_*`) credentials isolated from
  *   Payment (`pk_*`) credentials.
  * - Sandbox simulations require test keys (`pk_test_*` / `rk_test_*`) and reject live keys.
- * - Optional `authorize(ctx, operation)` RBAC hook is strictly fail-closed.
+ * - Mandatory fail-closed `authorize(ctx, operation)` RBAC hook for Merchant API actions
+ *   (throws `PaymosConfigurationError` when Merchant API credentials are configured without
+ *   `authorize`, and denies non-webhook actions with `403 PAYMOS_FORBIDDEN` if omitted;
+ *   webhook-only services may omit `authorize` for `processWebhook`, which verifies
+ *   `X-Webhook-Signature`).
  * - `processWebhook` verifies `X-Webhook-Signature` over exact raw bytes with constant-time
  *   `timingSafeEqual`, enforces bounded `O(1)` deduplication (`in_flight` -> retryable `503`),
  *   and emits `paymos.webhook.<event_type>` + `paymos.webhook.received` domain events.
@@ -862,18 +908,15 @@ export function PaymosServiceMixin(
     enableSandbox: options.enableSandbox === true,
   };
 
-  // If credentials were already supplied directly in options, validate eagerly now.
-  const hasDirectCredentials =
-    options.client !== undefined ||
-    options.payoutClient !== undefined ||
-    options.apiKey !== undefined ||
-    options.paymentApiKey !== undefined ||
-    options.apiSecret !== undefined ||
-    options.paymentApiSecret !== undefined ||
-    options.payoutApiKey !== undefined ||
-    options.payoutApiSecret !== undefined;
+  // If credentials were already supplied directly in options, require authorize and validate eagerly now.
+  const hasDirectCredentials = hasMerchantApiCredentials(options);
 
   if (hasDirectCredentials) {
+    if (typeof options.authorize !== "function") {
+      throw new PaymosConfigurationError(
+        "PaymosServiceMixin requires an authorize(ctx, operation) callback function when Merchant API credentials are configured (fail-closed).",
+      );
+    }
     // Dry-run credential & gate validation immediately (throws on live-key + enableSandbox,
     // mismatched key/secret environments, invalid baseUrl, etc.).
     const precheckOptions: PaymosServiceMixinOptions = {
@@ -883,7 +926,9 @@ export function PaymosServiceMixin(
     const previewHasPayout =
       options.payoutClient !== undefined ||
       options.payoutApiKey !== undefined ||
-      options.payoutApiSecret !== undefined;
+      (options as Record<string, unknown>).payoutKey !== undefined ||
+      options.payoutApiSecret !== undefined ||
+      (options as Record<string, unknown>).payoutSecret !== undefined;
     buildInternalState(precheckOptions, {
       ...gates,
       // Allow payout credentials to be supplied via settings.paymos if not passed directly yet.
@@ -910,6 +955,14 @@ export function PaymosServiceMixin(
       : options;
 
     try {
+      if (
+        hasMerchantApiCredentials(mergedOptions) &&
+        typeof mergedOptions.authorize !== "function"
+      ) {
+        throw new PaymosConfigurationError(
+          "PaymosServiceMixin requires an authorize(ctx, operation) callback function when Merchant API credentials are configured (fail-closed).",
+        );
+      }
       const state = buildInternalState(mergedOptions, gates);
       SERVICE_STATES.set(serviceInstance, state);
     } finally {

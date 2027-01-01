@@ -390,6 +390,7 @@ describe("Round-1 hostile audit regression tests (CRITICAL, HIGH, MEDIUM & LOW)"
               apiKey: "pk_test_NestedMixinKey777",
               apiSecret: "sk_test_NestedMixinSec777",
               webhookSecret: "whsec_NestedMixinWh777",
+              authorize: () => true,
               fetch: async () =>
                 new Response(JSON.stringify({ invoice_id: "inv_nested" }), {
                   status: 200,
@@ -439,7 +440,7 @@ describe("Round-1 hostile audit regression tests (CRITICAL, HIGH, MEDIUM & LOW)"
             },
           },
         },
-        PaymosServiceMixin({ enableSandbox: true }),
+        PaymosServiceMixin({ enableSandbox: true, authorize: () => true }),
       ],
     };
     const broker2 = new ServiceBroker({ logger: false });
@@ -637,6 +638,7 @@ describe("Round-1 hostile audit regression tests (CRITICAL, HIGH, MEDIUM & LOW)"
         PaymosServiceMixin({
           apiKey: "pk_test_val",
           apiSecret: "sk_test_val",
+          authorize: () => true,
           fetch: async () => new Response("{}"),
         }),
       ],
@@ -752,7 +754,8 @@ describe("Round-1 hostile audit regression tests (CRITICAL, HIGH, MEDIUM & LOW)"
       PaymosConfigurationError,
     );
 
-    // LOW #6: webhook-only mixin can call getServerTime cleanly!
+    // LOW #6: webhook-only mixin with explicit authorize can call getServerTime cleanly (publicClient),
+    // while webhook-only mixin without authorize fails closed 403 PAYMOS_FORBIDDEN on getServerTime!
     const broker = new ServiceBroker({ logger: false });
     brokers.push(broker);
     broker.createService({
@@ -760,6 +763,20 @@ describe("Round-1 hostile audit regression tests (CRITICAL, HIGH, MEDIUM & LOW)"
       mixins: [
         PaymosServiceMixin({
           webhookSecret: "whsec_only",
+          authorize: () => true,
+          fetch: async () =>
+            new Response(JSON.stringify({ server_time: 1700009999 }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            }),
+        }),
+      ],
+    });
+    broker.createService({
+      name: "webhookOnlyFailClosed",
+      mixins: [
+        PaymosServiceMixin({
+          webhookSecret: "whsec_only_fc",
           fetch: async () =>
             new Response(JSON.stringify({ server_time: 1700009999 }), {
               status: 200,
@@ -776,6 +793,7 @@ describe("Round-1 hostile audit regression tests (CRITICAL, HIGH, MEDIUM & LOW)"
         PaymosServiceMixin({
           apiKey: undefined,
           apiSecret: undefined,
+          authorize: undefined,
           fetch: async () =>
             new Response(JSON.stringify({ invoice_id: "inv_undef_ok" }), {
               status: 200,
@@ -787,6 +805,7 @@ describe("Round-1 hostile audit regression tests (CRITICAL, HIGH, MEDIUM & LOW)"
         paymos: {
           apiKey: "pk_test_FromSettings",
           apiSecret: "sk_test_FromSettings",
+          authorize: () => true,
         },
       },
     });
@@ -794,6 +813,13 @@ describe("Round-1 hostile audit regression tests (CRITICAL, HIGH, MEDIUM & LOW)"
 
     const serverTime = (await broker.call("webhookOnly.getServerTime")) as { server_time: number };
     expect(serverTime.server_time).toBe(1700009999);
+
+    const timeDenied = (await broker
+      .call("webhookOnlyFailClosed.getServerTime")
+      .catch((e: unknown) => e)) as PaymosMoleculerError;
+    expect(timeDenied).toBeInstanceOf(PaymosMoleculerError);
+    expect(timeDenied.code).toBe(403);
+    expect(timeDenied.type).toBe("PAYMOS_FORBIDDEN");
 
     const inv = (await broker.call("undefMerge.getInvoice", { invoice_id: "inv_1" })) as {
       invoice_id: string;
@@ -847,6 +873,7 @@ describe("Round-1 hostile audit regression tests (CRITICAL, HIGH, MEDIUM & LOW)"
         PaymosServiceMixin({
           apiKey: "pk_test_uri",
           apiSecret: "sk_test_uri",
+          authorize: () => true,
           fetch: async () => new Response("{}"),
         }),
       ],
@@ -954,6 +981,7 @@ describe("Round-1 hostile audit regression tests (CRITICAL, HIGH, MEDIUM & LOW)"
           apiKey: "pk_live_rpc_1",
           apiSecret: "sk_live_rpc_1",
           webhookSecret: "whsec_live_rpc_1",
+          authorize: () => true,
           webhookNowSeconds: () => 1700000000,
           webhookDedupStore: dedupStore,
         }),
@@ -1008,5 +1036,31 @@ describe("Round-1 hostile audit regression tests (CRITICAL, HIGH, MEDIUM & LOW)"
     });
     expect(dedupStore.size).toBe(0);
     expect(emitted).toHaveLength(0);
+  });
+
+  it("Class 1 security regression: missing authorize with settings.paymos credentials throws PaymosConfigurationError and still scrubs secrets", () => {
+    const broker = new ServiceBroker({ logger: false });
+    brokers.push(broker);
+
+    const schemaWithUnauthCreds: ServiceSchema = {
+      name: "paymosUnauthSettings",
+      mixins: [PaymosServiceMixin()],
+      settings: {
+        paymos: {
+          apiKey: "pk_test_NoAuthScrub111",
+          apiSecret: "sk_test_NoAuthScrub222",
+        },
+      },
+    };
+
+    let caught: unknown;
+    try {
+      broker.createService(schemaWithUnauthCreds);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(PaymosConfigurationError);
+    expect(inspect(caught)).not.toContain("pk_test_NoAuthScrub111");
+    expect(inspect(caught)).not.toContain("sk_test_NoAuthScrub222");
   });
 });

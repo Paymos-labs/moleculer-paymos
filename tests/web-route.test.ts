@@ -4,6 +4,8 @@ import { ServiceBroker, type Context } from "moleculer";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   InMemoryWebhookDedupStore,
+  PaymosConfigurationError,
+  PaymosMoleculerError,
   PaymosServiceMixin,
   createMoleculerWebPaymosRoute,
   type MoleculerWebPaymosRoute,
@@ -610,5 +612,140 @@ describe("createMoleculerWebPaymosRoute over real Node HTTP streams & Moleculer 
     expect(okResp.status).toBe(200);
     expect(dedupStore.completedCount).toBe(1);
     expect(received).toHaveLength(1);
+  });
+
+  it("security [Class 1]: webhook-only serviceAction works without authorize while Merchant API credentials require authorize and non-webhook actions fail closed 403", async () => {
+    // Merchant API credentials without authorize fail closed eagerly
+    expect(() =>
+      PaymosServiceMixin({
+        apiKey: "pk_test_route_noauth",
+        apiSecret: "sk_test_route_noauth",
+        webhookSecret: "whsec_route_noauth",
+      }),
+    ).toThrow(PaymosConfigurationError);
+
+    const broker = new ServiceBroker({ logger: false });
+    brokers.push(broker);
+    const events: PaymosWebhookEvent[] = [];
+    let upstreamCalls = 0;
+
+    // 1. Webhook-only service without authorize: processWebhook verifies HMAC-SHA256,
+    //    but Merchant API actions fail closed 403 PAYMOS_FORBIDDEN
+    broker.createService({
+      name: "paymosWhOnly",
+      mixins: [
+        PaymosServiceMixin({
+          webhookSecret: "whsec_webroute_only",
+          webhookNowSeconds: () => 1700000000,
+          fetch: async () => {
+            upstreamCalls += 1;
+            return new Response(JSON.stringify({ server_time: 1700000000 }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          },
+        }),
+      ],
+    });
+
+    // 2. Merchant API + webhook service with authorize allowing only processWebhook
+    broker.createService({
+      name: "paymosMerchantAuth",
+      mixins: [
+        PaymosServiceMixin({
+          apiKey: "pk_test_webroute_auth",
+          apiSecret: "sk_test_webroute_auth",
+          webhookSecret: "whsec_test_webroute_auth",
+          webhookNowSeconds: () => 1700000000,
+          authorize: (_ctx, op) => op === "processWebhook",
+          fetch: async () => {
+            upstreamCalls += 1;
+            return new Response(JSON.stringify({ invoice_id: "inv_never" }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          },
+        }),
+      ],
+    });
+
+    broker.createService({
+      name: "whObserver",
+      events: {
+        "paymos.webhook.invoice.paid"(ctx: Context<PaymosWebhookEvent>) {
+          events.push(ctx.params);
+        },
+      },
+    });
+    await broker.start();
+
+    // Verify webhook-only route succeeds on valid HMAC signature
+    const whOnlyRoute = createMoleculerWebPaymosRoute({
+      path: "/webhooks/paymos",
+      serviceAction: "paymosWhOnly.processWebhook",
+      broker,
+    });
+    const whOnlyPort = await startRouteServer(whOnlyRoute, broker);
+
+    const body1 = JSON.stringify({
+      event_id: "evt_wr_c1_1",
+      event_type: "invoice.paid",
+      version: 1,
+      occurred_at: 1700000000,
+      data: { invoice_id: "inv_wr_1", is_test: true },
+    });
+    const sig1 = buildPaymosWebhookSignatureHeader({
+      secret: "whsec_webroute_only",
+      timestamp: 1700000000,
+      rawBody: body1,
+    });
+    const ok1 = await sendRawHttp(whOnlyPort, {
+      headers: { "content-type": "application/json", "x-webhook-signature": sig1 },
+      body: body1,
+    });
+    expect(ok1.status).toBe(200);
+    expect(ok1.json).toEqual({ received: true, duplicate: false });
+
+    // Webhook-only service rejects non-webhook actions fail-closed with 403 PAYMOS_FORBIDDEN
+    const whOnlyErr = (await broker
+      .call("paymosWhOnly.getServerTime")
+      .catch((e: unknown) => e)) as PaymosMoleculerError;
+    expect(whOnlyErr).toBeInstanceOf(PaymosMoleculerError);
+    expect(whOnlyErr.code).toBe(403);
+    expect(whOnlyErr.type).toBe("PAYMOS_FORBIDDEN");
+
+    // Verify Merchant API + webhook service allows processWebhook via authorize, rejects getInvoice 403
+    const merchantRoute = createMoleculerWebPaymosRoute({
+      path: "/webhooks/paymos",
+      serviceAction: "paymosMerchantAuth.processWebhook",
+      broker,
+    });
+    const merchantPort = await startRouteServer(merchantRoute, broker);
+    const body2 = JSON.stringify({
+      event_id: "evt_wr_c1_2",
+      event_type: "invoice.paid",
+      version: 1,
+      occurred_at: 1700000000,
+      data: { invoice_id: "inv_wr_2", is_test: true },
+    });
+    const sig2 = buildPaymosWebhookSignatureHeader({
+      secret: "whsec_test_webroute_auth",
+      timestamp: 1700000000,
+      rawBody: body2,
+    });
+    const ok2 = await sendRawHttp(merchantPort, {
+      headers: { "content-type": "application/json", "x-webhook-signature": sig2 },
+      body: body2,
+    });
+    expect(ok2.status).toBe(200);
+    expect(events).toHaveLength(2);
+
+    const merchantDenied = (await broker
+      .call("paymosMerchantAuth.getInvoice", { invoice_id: "inv_1" })
+      .catch((e: unknown) => e)) as PaymosMoleculerError;
+    expect(merchantDenied).toBeInstanceOf(PaymosMoleculerError);
+    expect(merchantDenied.code).toBe(403);
+    expect(merchantDenied.type).toBe("PAYMOS_FORBIDDEN");
+    expect(upstreamCalls).toBe(0);
   });
 });

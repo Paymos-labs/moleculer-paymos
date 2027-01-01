@@ -43,7 +43,8 @@ broker.createService({
       enableRefunds: false,
       enableWithdrawals: false,
       enableSandbox: false,
-      // Fail-closed RBAC hook (must explicitly return true):
+      // Mandatory fail-closed RBAC hook for Merchant API actions (must explicitly return true;
+      // throws PaymosConfigurationError if omitted when Merchant API credentials are configured):
       authorize: async (ctx, operation) => {
         if (operation === "processWebhook") return true;
         return Boolean(ctx.meta?.serviceRole === "billing");
@@ -175,6 +176,7 @@ const event = constructPaymosWebhookEvent({
 
 ## Security Guarantees
 
+- **Mandatory fail-closed `authorize(ctx, operation)` for Merchant API actions:** Whenever Merchant API credentials (`client`, `payoutClient`, `apiKey`, `paymentApiKey`, `apiSecret`, `paymentApiSecret`, `payoutApiKey`, `payoutApiSecret`) are configured (directly or via `settings.paymos`), `authorize` is strictly required and omitting it throws `PaymosConfigurationError` immediately. At runtime, any non-webhook action invoked without `authorize` — or where `authorize` returns anything other than strict `true` or throws — fails closed with sanitized `403 PAYMOS_FORBIDDEN` without calling Paymos. Webhook-only services (`webhookSecret` without Merchant API credentials) may omit `authorize` for `processWebhook`, which authenticates strictly via Paymos HMAC-SHA256 `X-Webhook-Signature` (and still invokes `authorize` if provided).
 - **Zero credential exposure in Moleculer registry:** Credentials are stored in closure + private `WeakMap` state, never on `this.settings`. Even if configured via `settings.paymos`, `$secureSettings` and lifecycle scrubbing strip all secret fields before `serviceSpecification` / `$node.services` / transporter `INFO` publication.
 - **Canonical HMAC-SHA256 signing:** Signs `{timestamp}\n{METHOD}\n{path}\n{query}\n{body_sha256_or_empty}` with `Authorization: HMAC-SHA256 {api_key}:{base64}` and `X-Request-Timestamp`. Enforces HTTPS for remote origins and all live keys, refuses `3xx` redirects, caps response body streaming, and scrubs secrets (including JSON `\uXXXX`, `\/`, and `%XX` obfuscation) with linear-time ASCII-safe redaction.
 - **Hardened webhook verification & deduplication:** Verifies `X-Webhook-Signature` (`t={unix},v1={hex}` with multi-`v1=` 24-hour secret rotation and optional `string[]` secret arrays) via constant-time `crypto.timingSafeEqual`, rejects duplicate signature headers, enforces bounded raw-body size (`maxBodyBytes`, default `1 MiB`) and stream read timeout (`bodyReadTimeoutMs`, default `15s`), parses JSON with a prototype-pollution-safe reviver, validates all 18 canonical Paymos event types, and enforces `O(1)` TTL-bounded deduplication using monotonic `performance.now()` (`completed` -> `200 { received: true, duplicate: true }`, `in_flight` / `overloaded` -> `503` with `Retry-After: 5`).

@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   InMemoryWebhookDedupStore,
   PaymosConfigurationError,
+  PaymosHttpClient,
   PaymosMoleculerError,
   PaymosServiceMixin,
   type PaymosWebhookEvent,
@@ -92,6 +93,7 @@ describe("PaymosServiceMixin on a real Moleculer ServiceBroker", () => {
           apiSecret: "sk_test_meshSecret123",
           payoutApiKey: "rk_test_payout123",
           payoutApiSecret: "sk_test_payoutSecret123",
+          authorize: () => true,
           fetch: mockFetch,
           clock: () => 1_700_000_000_000,
         }),
@@ -182,6 +184,7 @@ describe("PaymosServiceMixin on a real Moleculer ServiceBroker", () => {
           payoutApiKey: "rk_test_ClosurePay999",
           payoutApiSecret: "sk_test_ClosurePaySec999",
           webhookSecret: "whsec_ClosureWh999",
+          authorize: () => true,
           fetch: async () => jsonResp({ invoice_id: "inv_closure" }),
         }),
       ],
@@ -196,6 +199,7 @@ describe("PaymosServiceMixin on a real Moleculer ServiceBroker", () => {
           apiKey: "pk_test_SettingsKey888",
           apiSecret: "sk_test_SettingsSec888",
           webhookSecret: "whsec_SettingsWh888",
+          authorize: () => true,
           fetch: async () => jsonResp({ invoice_id: "inv_settings" }),
         },
       },
@@ -252,6 +256,7 @@ describe("PaymosServiceMixin on a real Moleculer ServiceBroker", () => {
         PaymosServiceMixin({
           apiKey: "pk_test_gate",
           apiSecret: "sk_test_gate",
+          authorize: () => true,
           fetch: async () => jsonResp({}),
         }),
       ],
@@ -296,6 +301,7 @@ describe("PaymosServiceMixin on a real Moleculer ServiceBroker", () => {
           PaymosServiceMixin({
             apiKey: "pk_test_only",
             apiSecret: "sk_test_only",
+            authorize: () => true,
             enableWithdrawals: true,
           }),
         ],
@@ -307,6 +313,7 @@ describe("PaymosServiceMixin on a real Moleculer ServiceBroker", () => {
       PaymosServiceMixin({
         apiKey: "pk_live_prod",
         apiSecret: "sk_live_prod",
+        authorize: () => true,
         enableSandbox: true,
       }),
     ).toThrow(PaymosConfigurationError);
@@ -322,6 +329,7 @@ describe("PaymosServiceMixin on a real Moleculer ServiceBroker", () => {
           apiSecret: "sk_test_full",
           payoutApiKey: "rk_test_full",
           payoutApiSecret: "sk_test_full_payout",
+          authorize: () => true,
           allowCancel: true,
           enableRefunds: true,
           enableWithdrawals: true,
@@ -688,6 +696,7 @@ describe("PaymosServiceMixin on a real Moleculer ServiceBroker", () => {
         apiKey: "pk_live_mol_1",
         apiSecret: "sk_live_mol_1",
         webhookSecret: "whsec_test_mismatch",
+        authorize: () => true,
       }),
     ).toThrow(PaymosConfigurationError);
 
@@ -696,6 +705,7 @@ describe("PaymosServiceMixin on a real Moleculer ServiceBroker", () => {
         apiKey: "pk_test_mol_1",
         apiSecret: "sk_test_mol_1",
         webhookSecret: ["whsec_test_ok", "whsec_live_mixed"],
+        authorize: () => true,
       }),
     ).toThrow(PaymosConfigurationError);
 
@@ -720,6 +730,7 @@ describe("PaymosServiceMixin on a real Moleculer ServiceBroker", () => {
           apiKey: "pk_live_mol_parity",
           apiSecret: "sk_live_mol_parity",
           webhookSecret: liveSecret,
+          authorize: () => true,
           webhookNowSeconds: () => 1700000000,
           webhookDedupStore: dedupStore,
           onWebhookEvent: (event) => {
@@ -790,5 +801,136 @@ describe("PaymosServiceMixin on a real Moleculer ServiceBroker", () => {
     expect(dedupStore.completedCount).toBe(1);
     expect(hookCalls).toHaveLength(1);
     expect(emitted).toHaveLength(1);
+  });
+
+  it("security [Class 1]: requires authorize for Merchant API credentials (direct & settings.paymos), fails closed 403 PAYMOS_FORBIDDEN, and keeps webhook-only processWebhook working", async () => {
+    // 1. Eager constructor failure when any Merchant API credential form is supplied without authorize
+    const payClient = new PaymosHttpClient({
+      apiKey: "pk_test_noauth_client",
+      apiSecret: "sk_test_noauth_client",
+      fetch: async () => jsonResp({}),
+    });
+    const payoutClient = new PaymosHttpClient({
+      payoutApiKey: "rk_test_noauth_payout",
+      payoutApiSecret: "sk_test_noauth_payout",
+      fetch: async () => jsonResp({}),
+    });
+
+    expect(() =>
+      PaymosServiceMixin({ apiKey: "pk_test_noauth", apiSecret: "sk_test_noauth" }),
+    ).toThrow(PaymosConfigurationError);
+    expect(() =>
+      PaymosServiceMixin({ paymentApiKey: "pk_test_noauth", paymentApiSecret: "sk_test_noauth" }),
+    ).toThrow(PaymosConfigurationError);
+    expect(() =>
+      PaymosServiceMixin({ payoutApiKey: "rk_test_noauth", payoutApiSecret: "sk_test_noauth" }),
+    ).toThrow(PaymosConfigurationError);
+    expect(() => PaymosServiceMixin({ client: payClient })).toThrow(PaymosConfigurationError);
+    expect(() => PaymosServiceMixin({ payoutClient })).toThrow(PaymosConfigurationError);
+
+    // 2. Runtime settings.paymos Merchant API credentials without authorize throws PaymosConfigurationError in initializeServiceState
+    const brokerSettingsFail = await startBroker();
+    expect(() =>
+      brokerSettingsFail.createService({
+        name: "paymosSettingsNoAuth",
+        mixins: [PaymosServiceMixin()],
+        settings: {
+          paymos: {
+            apiKey: "pk_test_settings_noauth",
+            apiSecret: "sk_test_settings_noauth",
+          },
+        },
+      }),
+    ).toThrow(PaymosConfigurationError);
+
+    // 3. Webhook-only service without authorize allows HMAC-verified processWebhook,
+    //    while failing closed 403 PAYMOS_FORBIDDEN on all Merchant API actions without calling fetch
+    let upstreamCalls = 0;
+    const broker = await startBroker();
+    broker.createService({
+      name: "paymosWebhookOnly",
+      mixins: [
+        PaymosServiceMixin({
+          webhookSecret: "whsec_only_class1",
+          webhookNowSeconds: () => 1700000000,
+          fetch: async () => {
+            upstreamCalls += 1;
+            return jsonResp({ server_time: 1700000000 });
+          },
+        }),
+      ],
+    });
+    broker.createService({
+      name: "paymosAlwaysDeny",
+      mixins: [
+        PaymosServiceMixin({
+          apiKey: "pk_test_deny",
+          apiSecret: "sk_test_deny",
+          webhookSecret: "whsec_deny_class1",
+          webhookNowSeconds: () => 1700000000,
+          authorize: () => false,
+          fetch: async () => {
+            upstreamCalls += 1;
+            return jsonResp({ invoice_id: "inv_never" });
+          },
+        }),
+      ],
+    });
+    await broker.start();
+
+    // Webhook-only processWebhook succeeds via HMAC-SHA256
+    const whBody = JSON.stringify({
+      event_id: "evt_wh_only_c1",
+      event_type: "invoice.paid",
+      version: 1,
+      occurred_at: 1700000000,
+      data: { invoice_id: "inv_wh_c1" },
+    });
+    const whSig = buildPaymosWebhookSignatureHeader({
+      secret: "whsec_only_class1",
+      timestamp: 1700000000,
+      rawBody: whBody,
+    });
+    const whRes = (await broker.call("paymosWebhookOnly.processWebhook", {
+      rawBody: whBody,
+      signatureHeader: whSig,
+    })) as ProcessWebhookResult;
+    expect(whRes.received).toBe(true);
+
+    // Webhook-only service fails closed 403 PAYMOS_FORBIDDEN on all non-webhook actions
+    for (const [action, params] of [
+      ["paymosWebhookOnly.getInvoice", { invoice_id: "inv_1" }],
+      ["paymosWebhookOnly.getBalances", {}],
+      ["paymosWebhookOnly.getServerTime", {}],
+    ] as const) {
+      const err = (await broker
+        .call(action, params)
+        .catch((e: unknown) => e)) as PaymosMoleculerError;
+      expect(err).toBeInstanceOf(PaymosMoleculerError);
+      expect(err.code).toBe(403);
+      expect(err.type).toBe("PAYMOS_FORBIDDEN");
+    }
+
+    // Explicit authorize: () => false fails closed 403 PAYMOS_FORBIDDEN on both Merchant API and processWebhook
+    const deniedInvoice = (await broker
+      .call("paymosAlwaysDeny.getInvoice", { invoice_id: "inv_1" })
+      .catch((e: unknown) => e)) as PaymosMoleculerError;
+    expect(deniedInvoice).toBeInstanceOf(PaymosMoleculerError);
+    expect(deniedInvoice.code).toBe(403);
+    expect(deniedInvoice.type).toBe("PAYMOS_FORBIDDEN");
+
+    const denySig = buildPaymosWebhookSignatureHeader({
+      secret: "whsec_deny_class1",
+      timestamp: 1700000000,
+      rawBody: whBody,
+    });
+    const deniedWebhook = (await broker
+      .call("paymosAlwaysDeny.processWebhook", { rawBody: whBody, signatureHeader: denySig })
+      .catch((e: unknown) => e)) as PaymosMoleculerError;
+    expect(deniedWebhook).toBeInstanceOf(PaymosMoleculerError);
+    expect(deniedWebhook.code).toBe(403);
+    expect(deniedWebhook.type).toBe("PAYMOS_FORBIDDEN");
+
+    expect(upstreamCalls).toBe(0);
   });
 });

@@ -67,6 +67,7 @@ describe("Edge cases, full resource coverage, loopback HTTP mock & dual ESM/CJS 
         apiKey: "pk_test_a",
         paymentApiKey: "pk_test_b",
         apiSecret: "sk_test_s",
+        authorize: () => true,
       }),
     ).toThrow(PaymosConfigurationError);
   });
@@ -84,6 +85,7 @@ describe("Edge cases, full resource coverage, loopback HTTP mock & dual ESM/CJS 
       PaymosServiceMixin({
         client: shared,
         payoutClient: shared,
+        authorize: () => true,
         enableWithdrawals: true,
       }),
     ).toThrow(PaymosConfigurationError);
@@ -105,9 +107,32 @@ describe("Edge cases, full resource coverage, loopback HTTP mock & dual ESM/CJS 
       PaymosServiceMixin({
         client: payClient,
         payoutClient: livePayoutClient,
+        authorize: () => true,
         enableWithdrawals: true,
       }),
     ).toThrow(PaymosConfigurationError);
+  });
+
+  it("fails closed with PaymosConfigurationError when Merchant API credentials are passed without authorize", () => {
+    const payClient = new PaymosHttpClient({
+      apiKey: "pk_test_edge",
+      apiSecret: "sk_test_edge",
+      fetch: async () => new Response("{}"),
+    });
+    const payoutClient = new PaymosHttpClient({
+      payoutApiKey: "rk_test_edge",
+      payoutApiSecret: "sk_test_edge",
+      fetch: async () => new Response("{}"),
+    });
+
+    expect(() =>
+      PaymosServiceMixin({ apiKey: "pk_test_edge", apiSecret: "sk_test_edge" }),
+    ).toThrow(PaymosConfigurationError);
+    expect(() =>
+      PaymosServiceMixin({ payoutApiKey: "rk_test_edge", payoutApiSecret: "sk_test_edge" }),
+    ).toThrow(PaymosConfigurationError);
+    expect(() => PaymosServiceMixin({ client: payClient })).toThrow(PaymosConfigurationError);
+    expect(() => PaymosServiceMixin({ payoutClient })).toThrow(PaymosConfigurationError);
   });
 
   it("rejects invalid mixin options (emitMode, eventPrefix, webhookToleranceSeconds, webhookMaxBodyBytes)", () => {
@@ -141,6 +166,7 @@ describe("Edge cases, full resource coverage, loopback HTTP mock & dual ESM/CJS 
           apiSecret: "sk_test_all",
           payoutApiKey: "rk_test_all",
           payoutApiSecret: "sk_test_all_out",
+          authorize: () => true,
           enableRefunds: true,
           enableWithdrawals: true,
           enableSandbox: true,
@@ -325,6 +351,7 @@ describe("Edge cases, full resource coverage, loopback HTTP mock & dual ESM/CJS 
           PaymosServiceMixin({
             apiKey: "pk_test_err",
             apiSecret: "sk_test_err",
+            authorize: () => true,
             retry: false,
             fetch: async () =>
               new Response(
