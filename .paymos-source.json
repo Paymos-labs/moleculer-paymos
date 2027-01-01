@@ -1,6 +1,6 @@
 {
   "source_repository": "Paymos-labs/paymos",
   "source_path": "plugins/moleculer-paymos",
-  "source_commit": "520eb4d088cf2bb4fed22756ec728cd70ad84d68",
-  "version": "1.0.3"
+  "source_commit": "a8b6c3f75359c6b94fd70ee7b266a22869a8d778",
+  "version": "1.0.4"
 }
